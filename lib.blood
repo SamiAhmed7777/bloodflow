@@ -1,0 +1,91 @@
+namespace bloodflow
+@derive(Copy, Eq, Show)
+pub enum State { Pending, Running, Succeeded, Failed, Cancelled }
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidGraph, Cycle, InvalidTransition, Missing }
+pub struct Task { pub dependencies: Vec<u64>, pub max_attempts: u64 }
+pub struct Workflow { tasks: Vec<Task>, state: Vec<State>, attempts: Vec<u64> }
+pub fn create(tasks: [Task]) -> Workflow fails { Error } {
+    if tasks.len() == 0 || tasks.len() > 256 { fail .InvalidGraph }
+    let n = tasks.len()
+    for i in 0..n {
+        let t = tasks[i]
+        if t.max_attempts == 0 || t.max_attempts > 20 || t.dependencies.len() > n { fail .InvalidGraph }
+        for j in 0..t.dependencies.len() {
+            let d = t.dependencies[j]
+            if d >= n { fail .InvalidGraph }
+            for k in 0..j { if t.dependencies[k] == d { fail .InvalidGraph } }
+        }
+    }
+    // Topological validation without recursion.
+    let seen = Vec.filled(n, false)
+    let count = 0u64
+    for _ in 0..n {
+        for i in 0..n {
+            if seen[i] { continue }
+            let ready = for d in tasks[i].dependencies { if !seen[d] { break false } } else { true }
+            if ready { seen[i] = true; count += 1 }
+        }
+    }
+    if count != n { fail .Cycle }
+    Workflow { tasks: tasks.to_vec(), state: Vec.filled(n, .Pending), attempts: Vec.filled(n, 0u64) }
+}
+pub fn status(w: Workflow, id: u64) -> State fails { Error } {
+    if id >= w.tasks.len() { fail .Missing }
+    w.state[id]
+}
+pub fn ready(w: Workflow) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(w.tasks.len())
+    for i in 0..w.tasks.len() {
+        if w.state[i] != .Pending { continue }
+        let ok = for d in w.tasks[i].dependencies { if w.state[d] != .Succeeded { break false } } else { true }
+        if ok { out.push(i) }
+    }
+    out
+}
+pub fn start(mut w: Workflow, id: u64) -> () fails { Error } {
+    if !ready(w).contains(id) { fail .InvalidTransition }
+    w.state[id] = .Running
+    w.attempts[id] += 1
+}
+pub fn finish(mut w: Workflow, id: u64, success: bool) -> () fails { Error } {
+    if status(w, id)? != .Running { fail .InvalidTransition }
+    w.state[id] = if success { .Succeeded } else if w.attempts[id] >= w.tasks[id].max_attempts { .Failed } else { .Pending }
+}
+pub fn cancel(mut w: Workflow, id: u64) -> () fails { Error } {
+    if status(w, id)? != .Pending { fail .InvalidTransition }
+    w.state[id] = .Cancelled
+}
+priv fn task(deps: [u64], attempts: u64) -> Task { Task { dependencies: deps.to_vec(), max_attempts: attempts } }
+test "dependencies only become ready on success" {
+    let w = create([task([], 2), task([0], 1), task([0,1], 1)])?
+    assert ready(w) == [0u64]
+    assert (try start(mut w, 2)).is_err()
+    start(mut w, 0)?
+    finish(mut w, 0, true)?
+    assert ready(w) == [1u64]
+    start(mut w, 1)?
+    finish(mut w, 1, true)?
+    assert ready(w) == [2u64]
+}
+test "retry bound and dependent tasks stay blocked" {
+    let w = create([task([], 2), task([0], 1)])?
+    start(mut w, 0)?
+    finish(mut w, 0, false)?
+    assert ready(w) == [0u64]
+    start(mut w, 0)?
+    finish(mut w, 0, false)?
+    assert status(w, 0)? == .Failed && ready(w).len() == 0
+    assert (try finish(mut w, 0, true)).is_err()
+}
+test "cycles, invalid edges and duplicate edges rejected" {
+    assert (try create([task([1], 1), task([0], 1)])).is_err()
+    assert (try create([task([1], 1)])).is_err()
+    assert (try create([task([], 1), task([0,0], 1)])).is_err()
+}
+test "cancel pending work never starts it" {
+    let w = create([task([], 1), task([0], 1)])?
+    cancel(mut w, 0)?
+    assert ready(w).len() == 0
+    assert status(w, 0)? == .Cancelled
+}
